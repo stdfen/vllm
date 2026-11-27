@@ -46,23 +46,26 @@ uv build --wheel
 [设备草稿 Graph 补丁](../../../../docker/tensorfold-freetoken/patches/tensorfold-draft-device-graph.patch) ·
 [GDN 目标槽位回放补丁](../../../../docker/tensorfold-freetoken/patches/tensorfold-gdn-replay-destination.patch)
 
-## 默认构建 GB10 A1 256K 镜像
+## 构建 GB10 / Thor A1 256K 统一镜像
 
-`docker/tensorfold-freetoken/Dockerfile` 默认构建 `gb10-auto-a1-256k`。历史镜像
-`sha256:35dd797ea3526ebcf085a3c867240c95a34344209d0e40144c3f2decd75ade29`
-从官方 0.33.0 ARM64 构建 `gb10-auto`，装入 24 个锁定的 vLLM 运行时覆盖文件和
-TensorFold 0.6.0 wheel，再替换默认预设、发布清单和验证脚本。当前配方在一个
-多阶段构建里完成这两步，校验三个最终文件与历史构建逐字节一致。
-Dockerfile 和镜像元数据变化会产生新的镜像 ID。历史性能和逐 token 回执以原镜像 ID 为准。
+`docker/tensorfold-freetoken/Dockerfile` 的默认目标 `arm64-a1-256k` 产出一个
+`linux/arm64` 镜像。入口读取容器可见 CUDA 设备的 compute capability，设置 JIT 架构与缓存
+目录，然后启动 vLLM。无可见 GPU、架构不受支持或同时可见两种架构时，服务启动会退出。
 
-默认预设使用 262144 上下文、K=15、FP8 KV、FP32 SSM、并发上限 8 和分块 prefill，
-关闭前缀缓存。配合历史混合量化权重使用 FP8 Attention 和 NVFP4 MLP。
-保留长前缀 C1 独占路由，并启用 A1 的批次候选预算、多请求 GPU 状态提交、
-C8 及短前缀通用 Graph 分桶和长前缀 Graph。
+| 容器可见 GPU | JIT 架构 | 默认容器缓存目录 | 内核选择 |
+| --- | --- | --- | --- |
+| GB10 SM121 | `12.1` | `/root/.cache/tensorfold/sm121/.cache` | GB10 A1 路径 |
+| T5000 / Thor SM110 | `11.0` | `/root/.cache/tensorfold/sm110/.cache` | Thor A1 路径，满足形状和 dtype 条件时启用 SM110 常规 FP8 prefill |
 
-在 Linux ARM64 主机上，用支持命名上下文的 Docker BuildKit 执行。将 `bundle` 指向
-共享工作区 `artifacts/20261125-gb10-tree-dflash2-auto/release-v2/build-context.tar.gz` 的副本。
-模型权重在运行时挂载。 [Dockerfile](../../../../docker/tensorfold-freetoken/Dockerfile)
+两种 GPU 共用 `gb10-auto` A1 预设。默认参数为 262144 上下文、Tree-DFlash2 K=15、
+FP8 KV、FP32 SSM、并发上限 8、显存利用率 0.75、分块 prefill 和关闭前缀缓存。
+预设同时启用批次候选预算、多请求 GPU 状态提交、C8 和通用 Graph 分桶、长前缀 Graph
+及 C1 独占策略。Graph 重放由实际批次形状和路由决定。
+
+在 Linux ARM64 构建机上执行。命令使用 Docker BuildKit 命名上下文和本机已有的锁定基镜像。
+从 vLLM 仓库内运行，将 `bundle` 指向共享工作区
+`artifacts/20261125-gb10-tree-dflash2-auto/release-v2/build-context.tar.gz` 的副本。
+主模型和草稿模型在启动服务时挂载。 [Dockerfile](../../../../docker/tensorfold-freetoken/Dockerfile)
 
 ```bash
 set -eu
@@ -70,56 +73,134 @@ repo=$(git rev-parse --show-toplevel)
 bundle=/absolute/path/to/build-context.tar.gz
 context=$(mktemp -d)
 recipe="$repo/docker/tensorfold-freetoken"
-image=vllm-tensorfold:0.33.0-gb10-auto-a1-256k
+image=vllm-tensorfold:0.33.0-arm64-a1-256k
 printf '%s  %s\n' 78943ec63c3dbb1920f222fcee860eddf74148ec36818ba3cb0e391e9c84431e "$bundle" |
     sha256sum -c -
 tar -xzf "$bundle" -C "$context"
 test "$(docker image inspect -f '{{.Id}} {{.Architecture}}' vllm/vllm-openai:v0.33.0)" = \
     'sha256:a0dfdeea1d42d4201c82d9bb44f2f4bb1ac2ef5aea196e9e0d1007a2834d2f70 arm64'
-DOCKER_BUILDKIT=1 docker build --platform linux/arm64 --pull=false --network=none \
+docker buildx build --load --platform linux/arm64 --pull=false --network=none \
+    --target arm64-a1-256k \
     --build-context "gb10-release=$context/build-context" \
     -f "$recipe/Dockerfile" -t "$image" "$recipe"
-docker run --rm --network none "$image" --print-config
+docker run --rm --pull never --network none "$image" --print-config
 ```
 
-2026-11-27 已在 GB10 使用默认目标完成构建。验收标签为
-`vllm-tensorfold:0.33.0-gb10-auto-a1-256k`，本机镜像 ID 为
-`sha256:e3e2763f7e67f0c3c7e06f295111f4a69f1ffebaa8949d2e0d325f593fb520ae`。
-离线核对确认默认预设与历史 A1 镜像逐字节一致。
+复现历史 GB10 配方时，把构建目标改为 `gb10-auto-a1-256k`，并使用
+`vllm-tensorfold:0.33.0-gb10-auto-a1-256k` 标签。该目标保留历史入口和
+`/root/.cache` 缓存挂载方式。历史性能和逐 token 回执以各自的镜像身份为准。
 
-历史 A1 的 105 项 FlashInfer tactic 是宿主机运行缓存。复现实测时，把历史
-`20261125-gb10-tree-dflash2-reference-tails/tails/cache/a1/flashinfer/autotune/v2`
-复制到专用宿主机缓存目录的 `flashinfer/autotune/v2`，再把该缓存目录挂载到容器
-`/root/.cache`。主模型和草稿模型分别挂载到 `/model` 和 `/drafter`。
-使用默认预设启动时，镜像名后可以直接传 `--host` 或 `--port` 等覆盖项。
+### 将同一次构建交付给两台机器
 
-## 在 GB10 启动与检查
+使用已有镜像仓库时，推送一次构建机上的镜像，记录 `docker push` 返回的 manifest
+digest。两台机器均用相同的 `仓库地址@sha256:...` 拉取和启动。构建机上的 Docker
+配置 ID 与分发使用的 OCI manifest digest 分别记录。
 
-以下命令使用上述默认 A1 256K 镜像。请先按上节准备历史 tactic 缓存，
-并选用空闲 GPU 和端口。主模型与草稿模型均只读挂载。
+离线交付可在构建机上用 Skopeo 导出一次 OCI 包。下面的命令在一个空目录内执行，
+要求本机已加载 `vllm-tensorfold:0.33.0-arm64-a1-256k`。
 
 ```bash
-image=vllm-tensorfold:0.33.0-gb10-auto-a1-256k
-model_dir=/data/models/RadixArk-Qwen3.8-27B-NVFP4
-draft_dir=/data/models/Qwen3.8-27B-DFlash2
-cache_dir=/absolute/path/to/dedicated-cache
-docker run -d --name qwen38-gb10-auto-a1-256k \
-    --gpus device=0 --ipc=host -p 127.0.0.1:18049:8000 \
-    --mount "type=bind,src=$model_dir,dst=/model,readonly" \
-    --mount "type=bind,src=$draft_dir,dst=/drafter,readonly" \
-    --mount "type=bind,src=$cache_dir,dst=/root/.cache" "$image"
-
-curl -fsS http://127.0.0.1:18049/health
-curl -fsS http://127.0.0.1:18049/v1/models
-curl -fsS http://127.0.0.1:18049/v1/completions \
-    -H 'Content-Type: application/json' \
-    -d '{"model":"qwen3.8-27b","prompt":"The capital of France is","temperature":0,"seed":11230,"max_tokens":16,"ignore_eos":true,"return_token_ids":true}'
+set -euo pipefail
+image=vllm-tensorfold:0.33.0-arm64-a1-256k
+version=0.33.0-arm64-a1-256k
+archive="vllm-tensorfold-$version.oci.tar"
+layout=$(mktemp -d)
+skopeo copy "docker-daemon:$image" "oci:$layout:$version"
+skopeo inspect --raw "oci:$layout:$version" | sha256sum
+tar -cf "$archive" -C "$layout" index.json oci-layout blobs
+sha256sum "$archive" > archive.sha256
 ```
 
-用日志和 `/metrics` 核对目标验树、接受状态提交及实际 Graph 重放。
-`vllm:tensorfold_batch_graph_bucket_total` 按实际批大小和执行路径计数。
-固定冒烟用于验证服务响应。输出一致性需通过 ShareGPT 逐 token 门禁。
+将包和 `archive.sha256` 一起复制。T5000 上已验证 Docker 29 的 containerd 镜像存储
+可以直接导入 OCI 包。导入后以 `docker load` 报告的本地引用为准，
+需要时执行 `docker tag <导入后的引用> vllm-tensorfold:0.33.0-arm64-a1-256k`。
+构建机可直接使用已加载的构建产物。
 
-结束测试时用 `docker stop -t 30 qwen38-gb10-auto-a1-256k` 释放测试资源。
+```bash
+sha256sum -c archive.sha256
+docker load --input vllm-tensorfold-0.33.0-arm64-a1-256k.oci.tar
+```
+
+2026-11-27 的实机分流验收使用 OCI manifest
+`sha256:833b060d63357c9893d573438408171a09aee5a1fe509cd36ab0b4c7b0173c49`。
+GB10 上的构建配置 ID 为
+`sha256:4e95d324bfc5f1ba5c2eea4f60fb27191783b2659eb189e2699e054b7018cb60`。
+两台主机分别返回 `sm121` 和 `sm110`。这次验收使用无权重 GPU 探测。
+
+## 在 GB10 或 T5000 上启动
+
+先按主机选择以下一组变量。示例路径对应已使用过的 Qwen3.8-27B-NVFP4 与 DFlash2
+权重。选择空闲 GPU 和宿主机端口，并使用单独的可写缓存目录。
+
+**GB10**
+
+```bash
+gpu_args=(--gpus device=0)
+model_dir=/data/models/RadixArk-Qwen3.8-27B-NVFP4
+draft_dir=/data/models/Qwen3.8-27B-DFlash2
+cache_dir="$HOME/.cache/qwen38-arm64-a1-256k"
+```
+
+**T5000 / Thor**
+
+```bash
+gpu_args=(--runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all \
+    -e NVIDIA_DRIVER_CAPABILITIES=compute,utility)
+model_dir=/home/sd1/vllm-qwen38-thor-auto-a1-256k-20261125/model
+draft_dir=/home/sd1/tf-thor-2319-20261123.oRHlZc/nvfp4-preflight/drafter
+cache_dir="$HOME/.cache/qwen38-arm64-a1-256k"
+```
+
+在同一个 Bash 会话中先检查选路，再启动模型。离线导入或从镜像仓库拉取后，
+可把 `image` 换成对应的本地标签或 digest 引用。
+
+```bash
+set -euo pipefail
+image=vllm-tensorfold:0.33.0-arm64-a1-256k
+name=qwen38-arm64-a1-256k
+test -f "$model_dir/config.json"
+test -f "$draft_dir/model.safetensors"
+mkdir -p "$cache_dir"
+
+docker run --rm --pull never --network none "${gpu_args[@]}" \
+    "$image" --print-gpu-config
+
+docker run -d --init --pull never --name "$name" \
+    "${gpu_args[@]}" --ipc=host -p 127.0.0.1:18049:8000 \
+    -e PROMETHEUS_MULTIPROC_DIR=/tmp/vllm-graph-metrics \
+    --tmpfs /tmp/vllm-graph-metrics:rw,mode=1777 \
+    --mount "type=bind,src=$model_dir,dst=/model,readonly" \
+    --mount "type=bind,src=$draft_dir,dst=/drafter,readonly" \
+    --mount "type=bind,src=$cache_dir,dst=/root/.cache/tensorfold" "$image"
+```
+
+`--print-config` 可在无 GPU 容器中查看默认预设。`--print-gpu-config` 可在挂载权重前
+验证 GPU 选路。正常启动时日志包含 `TREE_DFLASH2_GPU`。为当前镜像准备
+历史 FlashInfer tactic 时，将对应设备的 `flashinfer/autotune/v2` 放入宿主机缓存的
+`sm121/.cache` 或 `sm110/.cache` 下。`TREE_DFLASH2_CACHE_ROOT` 可覆盖容器缓存根目录，
+挂载目的路径需同步修改。
+
+## 检查服务与 DFlash2 实际运行
+
+服务就绪后，检查健康状态、模型列表、一次流式补全和指标。将监听端口、模型名或
+精度等参数改为其他值时，按实际配置核验回执。
+
+```bash
+docker logs "$name" 2>&1 | grep -F TREE_DFLASH2_GPU
+curl -fsS http://127.0.0.1:18049/health
+curl -fsS http://127.0.0.1:18049/v1/models
+curl -fsSN http://127.0.0.1:18049/v1/completions \
+    -H 'Content-Type: application/json' \
+    -d '{"model":"qwen3.8-27b","prompt":"The capital of France is","temperature":0,"seed":11230,"max_tokens":128,"ignore_eos":true,"stream":true,"return_token_ids":true}'
+curl -fsS http://127.0.0.1:18049/metrics |
+    grep -E '^vllm:(spec_decode_num_(draft|accepted)_tokens_total|tensorfold_batch_graph_bucket_total)'
+```
+
+核对正式请求窗口前后的草拟与接受 token 增量。验树和状态提交路径可查看服务日志，
+`vllm:tensorfold_batch_graph_bucket_total` 按实际批大小和执行路径计数。
+验证 SM110 FP8 prefill 时，使用符合条件的请求并检查编译产物或 profiler。
+服务冒烟之后可用固定 ShareGPT 提示包做逐 token 验收。
+
+结束测试时执行 `docker stop -t 30 "$name"`。
 
 [AMD64 / SM89 FreeToken 镜像构建指南](../../qwen36_freetoken/patch_and_image.md)

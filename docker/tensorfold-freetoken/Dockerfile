@@ -61,3 +61,20 @@ RUN --mount=type=bind,source=configure_gb10_a1.py,target=/tmp/configure_gb10_a1.
         'd393f7cf77924a03c1276627b788d4215c560ce4ebe047f3867f5dfb17dbf05e  verify_image.py' \
         | sha256sum -c -; \
     VLLM_TARGET_DEVICE=cpu /opt/tree-venv/bin/python -B verify_image.py --profiles
+
+FROM gb10-auto-a1-256k AS arm64-a1-256k
+
+LABEL org.opencontainers.image.title="vLLM 0.33.0 GB10 and Thor Tree-DFlash2" \
+      org.opencontainers.image.version="0.33.0-arm64-a1-256k"
+
+# The entrypoint sets the JIT target from the CUDA device before starting vLLM.
+ENV TORCH_CUDA_ARCH_LIST=""
+
+COPY select_gpu.py /opt/tree-dflash2/
+RUN --mount=type=bind,source=install_dual_arch.py,target=/tmp/install_dual_arch.py,readonly \
+    --mount=type=bind,source=patches/vllm-thor-fp8-prefill.patch,target=/tmp/vllm-thor-fp8-prefill.patch,readonly \
+    set -eu; \
+    /opt/tree-venv/bin/python -B /tmp/install_dual_arch.py /tmp/vllm-thor-fp8-prefill.patch; \
+    VLLM_TARGET_DEVICE=cpu /opt/tree-venv/bin/python -B /opt/tree-dflash2/verify_image.py --profiles
+
+ENTRYPOINT ["/opt/tree-venv/bin/python", "-B", "/opt/tree-dflash2/select_gpu.py"]
