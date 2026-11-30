@@ -1286,6 +1286,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
+            if self.speculator is not None and getattr(
+                self.speculator, "tensorfold_full", False
+            ):
+                self.speculator.seed_request_history(
+                    req_id,
+                    new_req_data.prefill_token_ids,
+                    new_req_data.num_computed_tokens,
+                )
             req_index = self.req_states.req_id_to_index[req_id]
             if self.adaptive_verification is not None:
                 self.adaptive_verification.add_request(req_index)

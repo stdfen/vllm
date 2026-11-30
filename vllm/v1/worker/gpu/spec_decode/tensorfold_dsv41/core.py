@@ -10,6 +10,7 @@ Keep strict comparisons, float64 arithmetic and insertion-order tie breaking.
 
 import math
 from dataclasses import dataclass, field
+from typing import Self
 
 ROUND_MS = (
     30.0,
@@ -196,6 +197,20 @@ class LaneState:
     verified: int = 0
     accepted: int = 0
     committed: int = 0
+
+    @classmethod
+    def from_prefill(cls, token_ids: list[int], computed: int) -> Self:
+        if not 0 <= computed <= len(token_ids):
+            raise ValueError("TensorFold prefill offset is outside the token history")
+        return cls(context=token_ids[:computed])
+
+    def append_prefill(self, offset: int, token_ids: list[int]) -> None:
+        if len(self.context) != offset:
+            raise RuntimeError(
+                f"TensorFold prompt history offset mismatch: "
+                f"history={len(self.context)}, offset={offset}"
+            )
+        self.context.extend(token_ids)
 
     def copy_proposal(self, room: int = 6) -> list[int]:
         result = self.lookup.propose(self.context, min(self.copy_width, room - 1))

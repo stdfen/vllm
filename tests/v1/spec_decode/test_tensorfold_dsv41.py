@@ -68,6 +68,48 @@ def test_multilane_state_isolation_after_slot_replacement():
     assert lanes["replacement"].residual == [0.0] * 5
 
 
+@pytest.mark.parametrize("cached", [0, 256, 512])
+def test_prefill_history_preserves_cached_prefix_and_chunk_order(cached):
+    tokens = list(range(701))
+    lane = core["CalibratedLaneState"].from_prefill(tokens, cached)
+    other = core["CalibratedLaneState"].from_prefill(tokens, 0)
+
+    lane.append_prefill(cached, tokens[cached:600])
+    lane.append_prefill(600, tokens[600:])
+    lane.observe(0, 0, [701])
+
+    assert lane.context == tokens + [701]
+    assert other.context == []
+    assert lane.rounds == 1 and lane.committed == 1
+
+
+def test_prefill_history_rebuild_uses_updated_sequence_and_resets_lane():
+    tokens = list(range(300))
+    lane = core["CalibratedLaneState"].from_prefill(tokens, 256)
+    lane.append_prefill(256, tokens[256:])
+    lane.observe_confidence([0.0], 1, 1)
+    lane.observe(1, 1, [300, 301])
+
+    # The scheduler can carry prior output tokens in a rebuilt prefill.
+    replay = tokens + [300, 301, 400, 401]
+    resumed = type(lane).from_prefill(replay, 302)
+    assert resumed.context == lane.context
+    assert resumed.rounds == 0 and resumed.trials == [0] * 5
+    resumed.append_prefill(302, replay[302:])
+    assert resumed.context == replay
+    assert lane.context == replay[:302]
+
+
+def test_prefill_history_rejects_invalid_offsets():
+    lane_class = core["CalibratedLaneState"]
+    with pytest.raises(ValueError, match="outside the token history"):
+        lane_class.from_prefill([1, 2], 3)
+    lane = lane_class.from_prefill([1, 2, 3], 2)
+    with pytest.raises(RuntimeError, match="history=2, offset=1"):
+        lane.append_prefill(1, [2, 3])
+    assert lane.context == [1, 2]
+
+
 @pytest.mark.parametrize("streams", [2, 4, 8])
 def test_graph_uniform_prefix_matches_complete_rate_search(streams):
     rule = core["MultiLaneRule"]()

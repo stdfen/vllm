@@ -233,6 +233,16 @@ class TensorFoldDSV41Speculator(DFlashSpeculator):
             self.batch_plan = self.target_output = self.round_start = None
             self.rule = MultiLaneRule()
 
+    def seed_request_history(
+        self, req_id: str, prefill_token_ids: list[int], num_computed_tokens: int
+    ) -> None:
+        # Cached KV skips these tokens in the flattened batch input. Rebuild the
+        # history from the scheduler's CPU token IDs before processing the suffix.
+        if num_computed_tokens:
+            self.lanes[req_id] = CalibratedLaneState.from_prefill(
+                prefill_token_ids, num_computed_tokens
+            )
+
     def remove_request(self, req_id: str) -> None:
         self.lanes.pop(req_id, None)
         self.held.pop(req_id, None)
@@ -502,7 +512,9 @@ class TensorFoldDSV41Speculator(DFlashSpeculator):
                         int(input_batch.num_scheduled_tokens[0]),
                         int(input_batch.prefill_len_np[0]) - offset,
                     )
-                    lane.context.extend(input_batch.input_ids[:amount].cpu().tolist())
+                    lane.append_prefill(
+                        offset, input_batch.input_ids[:amount].cpu().tolist()
+                    )
             if not input_batch.is_prefilling_np[0] and plan is not None:
                 depth = plan[req][1]
                 accepted = max(0, count - 1)
@@ -615,9 +627,7 @@ class TensorFoldDSV41Speculator(DFlashSpeculator):
                     int(batch.prefill_len_np[i]) - offset,
                 )
                 start = int(batch.query_start_loc_np[i])
-                if len(lane.context) != offset:
-                    raise RuntimeError("TensorFold prompt history offset mismatch")
-                lane.context.extend(prompt_ids[start : start + amount])
+                lane.append_prefill(offset, prompt_ids[start : start + amount])
                 lane.context.extend(committed)
             elif plan is not None:
                 p = plan[req]
