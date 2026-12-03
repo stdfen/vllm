@@ -292,6 +292,11 @@ class Scheduler(SchedulerInterface):
             cache_size=encoder_cache_size, vllm_config=vllm_config
         )
         speculative_config = vllm_config.speculative_config
+        self.tree_dflash2_track_isolation = bool(
+            speculative_config
+            and speculative_config.tree_dflash2_tensorfold_c1_auto_isolate
+        )
+        self.tree_dflash2_isolated_req_id: str | None = None
         self.use_eagle = False
         self.use_eagle_block_drop = False
         self.num_spec_tokens = vllm_config.num_speculative_tokens
@@ -1746,6 +1751,12 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
+            tree_dflash2_isolated_req_id=(
+                self.tree_dflash2_isolated_req_id
+                if len(num_scheduled_tokens) == 1
+                and self.tree_dflash2_isolated_req_id in num_scheduled_tokens
+                else None
+            ),
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
         )
 
@@ -2943,6 +2954,11 @@ class Scheduler(SchedulerInterface):
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
+            if self.tree_dflash2_track_isolation:
+                # Only arrivals can qualify. Draining the queue cannot promote a tail.
+                self.tree_dflash2_isolated_req_id = (
+                    None if self.requests else request.request_id
+                )
             if request.resumable:
                 request.streaming_queue = deque()
             self._enqueue_waiting_request(request)

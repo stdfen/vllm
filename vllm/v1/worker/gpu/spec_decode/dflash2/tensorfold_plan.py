@@ -164,6 +164,24 @@ def can_capture_verification_graph(
     return len(shapes) < 8 and sum(shape[0] == requests for shape in shapes) < 2
 
 
+def should_use_c1_reference_curve(
+    requests: int,
+    prefix_tokens: int,
+    *,
+    always: bool,
+    min_prefix_tokens: int | None,
+    eligible: bool,
+) -> bool:
+    return (
+        eligible
+        and requests == 1
+        and (
+            always
+            or (min_prefix_tokens is not None and prefix_tokens >= min_prefix_tokens)
+        )
+    )
+
+
 class VerifyCosts:
     """Cost curve used by TensorFold's expected-tokens-per-ms allocator."""
 

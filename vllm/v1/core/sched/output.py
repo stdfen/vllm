@@ -324,6 +324,9 @@ class SchedulerOutput:
     # drafter can skip proposing them.
     skip_drafts: bool = False
 
+    # The scheduled request that has had no concurrent peer since admission.
+    tree_dflash2_isolated_req_id: str | None = None
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(

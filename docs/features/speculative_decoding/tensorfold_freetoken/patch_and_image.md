@@ -180,6 +180,25 @@ docker run -d --init --pull never --name "$name" \
 `sm121/.cache` 或 `sm110/.cache` 下。`TREE_DFLASH2_CACHE_ROOT` 可覆盖容器缓存根目录，
 挂载目的路径需同步修改。
 
+## Star Edge 优化与回滚
+
+统一镜像的 `arm64-a1-256k` 目标使用锁定的 A1 发布包。该包已经包含 GB10 自动路由，
+并在 `gb10-auto` 预设中设定 8,192 token 的阈值。请求从入队起一直没有并发同伴，
+且达到阈值时，使用固定 C1 参考成本曲线。出现同伴后，即使剩下单条请求，
+也继续使用在线成本曲线。
+
+| 优化 | 源码补丁与镜像来源 |
+| --- | --- |
+| GB10 自动路由 | [原始补丁](../../../../docker/tensorfold-freetoken/patches/auto-routing.patch) · [vLLM 源码适配](../../../../docker/tensorfold-freetoken/patches/gb10-auto-routing-vllm-0.33.0.patch)。镜像直接使用 A1 发布包内的实现。 |
+| Thor FP8 prefill | [构建补丁](../../../../docker/tensorfold-freetoken/patches/vllm-thor-fp8-prefill.patch)。用于 SM110、FP8 Q、per-tensor FP8 KV、head dim 256、每 KV 头对应 6 个 Q 头、query 长度至少 32 的普通 Triton attention。 |
+| Thor W4A4 验树 | [构建补丁](../../../../docker/tensorfold-freetoken/patches/thor-w4a4-tree-verify.patch)。在 SM110 的 Qwen3.8 ModelOpt NVFP4 原生验树上替换 gate、up、down 的 MLP 投影。 |
+
+统一镜像的安装脚本核对两份 Thor 补丁应用前后的源码 SHA-256，并更新镜像内
+`/opt/tree-overlay/overlay-manifest.json` 与 `/opt/tree-dflash2/release-lock.json`。
+W4A4 默认关闭。在 Thor 的启动命令中添加 `-e TF_TREE_VERIFY_THOR_W4A4=1`
+即可开启，移除环境变量即可回滚。历史 W4A4 的全模型逐 token 门禁曾失败，
+开启后需在 SM110 上重新验收。
+
 ## 检查服务与 DFlash2 实际运行
 
 服务就绪后，检查健康状态、模型列表、一次流式补全和指标。将监听端口、模型名或

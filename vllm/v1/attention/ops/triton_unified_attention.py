@@ -289,6 +289,7 @@ def kernel_unified_attention(
     USE_TD: tl.constexpr = False,
     USE_TD_QO: tl.constexpr = False,
     Q_IS_FP8: tl.constexpr = False,
+    THOR_FP8_PREFILL: tl.constexpr = False,
     # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window
     # instead of letting them override it. Default False preserves the
     # original (causal AND SW) OR mm_prefix behavior for all other models.
@@ -351,6 +352,9 @@ def kernel_unified_attention(
 
     dim_mask = tl.where(offs_d < HEAD_SIZE, 1, 0).to(tl.int1)
     query_mask_0 = tl.where(query_pos < cur_batch_query_len, 1, 0).to(tl.int1)
+    if THOR_FP8_PREFILL:
+        # Six Q heads per KV head leave unused rows in a power-of-two tile.
+        query_mask_0 &= offs_m < BLOCK_Q * num_queries_per_kv
     query_mask_1 = tl.where(query_offset_1 < num_query_heads, 1, 0).to(tl.int1)
 
     # Q : (BLOCK_M, HEAD_SIZE_PADDED)
@@ -989,7 +993,23 @@ def unified_attention(
         and num_queries_per_kv <= 16
         and current_platform.is_device_capability_family(100)
     )
-    if tuned_large_head:
+    thor_fp8_prefill = (
+        head_size == 256
+        and num_queries_per_kv == 6
+        and max_seqlen_q >= 32
+        and kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
+        and q.dtype == current_platform.fp8_dtype()
+        and tree_ancestor_bits is None
+        and not use_td
+        and current_platform.is_device_capability_family(110)
+    )
+    if thor_fp8_prefill:
+        # Use a tile large enough for Thor's native FP8 MMA.
+        BLOCK_M = 128
+        BLOCK_Q = BLOCK_M // num_queries_per_kv
+        launch_num_warps = 4
+        launch_num_stages = 1
+    elif tuned_large_head:
         BLOCK_M = 32
         BLOCK_Q = BLOCK_M // num_queries_per_kv
         launch_num_warps = 8
@@ -1025,7 +1045,9 @@ def unified_attention(
 
     # Wider KV tile for the tuned large-head path (see above). Only the 2D
     # path (used when max_seqlen_q > 1) reads TILE_SIZE_PREFILL.
-    if tuned_large_head:
+    if thor_fp8_prefill:
+        TILE_SIZE_PREFILL = 64
+    elif tuned_large_head:
         TILE_SIZE_PREFILL = 128
 
     # USE_TD requires BLOCK_SIZE % TILE_SIZE == 0 (enforced by a
@@ -1096,6 +1118,7 @@ def unified_attention(
                 or use_per_seq_causal
                 or use_mm_prefix
                 or tuned_large_head
+                or thor_fp8_prefill
             )
         )
         or num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) > seq_threshold_3D
@@ -1216,6 +1239,7 @@ def unified_attention(
         IS_3D=use_3d,
         KV_QUANT_MODE=kv_quant_mode,
         Q_IS_FP8=(q.dtype == current_platform.fp8_dtype()),
+        THOR_FP8_PREFILL=thor_fp8_prefill,
         CHUNK_LOOKBACK=chunk_lookback,
         CHUNK_SIZE=chunk_size,
         USE_TD=use_td,

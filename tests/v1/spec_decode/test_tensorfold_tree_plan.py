@@ -12,7 +12,34 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.tensorfold_plan import (
     can_capture_batch_verification_graph,
     can_capture_verification_graph,
     is_long_verification_graph,
+    should_use_c1_reference_curve,
 )
+
+
+@pytest.mark.parametrize(
+    ("requests", "prefix_tokens", "always", "threshold", "eligible", "expected"),
+    [
+        (1, 8191, False, 8192, True, False),
+        (1, 8192, False, 8192, True, True),
+        (1, 8192, False, 8192, False, False),
+        (2, 8192, False, 8192, True, False),
+        (1, 1, True, None, True, True),
+        (1, 8192, False, None, True, False),
+    ],
+)
+def test_c1_reference_curve_routing(
+    requests, prefix_tokens, always, threshold, eligible, expected
+):
+    assert (
+        should_use_c1_reference_curve(
+            requests,
+            prefix_tokens,
+            always=always,
+            min_prefix_tokens=threshold,
+            eligible=eligible,
+        )
+        is expected
+    )
 
 
 @pytest.mark.parametrize(

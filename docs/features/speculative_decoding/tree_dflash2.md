@@ -82,8 +82,8 @@ Select `"tree_dflash2_mode": "tensorfold"` with
 `"enable_tree_dflash2": true`, `"method": "dflash"` and
 `"num_speculative_tokens": 15`. The 15 tokens are a lookahead ceiling.
 The synchronous scheduler gets the actual variable number of draft rows per
-request. The TensorFold mode requires the TensorFold 0.6.0 package, GB10,
-local Qwen3.8 ModelOpt NVFP4 target and DFlash2 checkpoints, eager V2,
+request. The TensorFold mode accepts GB10 (SM121) and Thor (SM110). It requires
+TensorFold 0.6.0, local Qwen3.8 ModelOpt NVFP4 and DFlash2 checkpoints, eager V2,
 Triton Attention, FP8 E4M3 or BF16 KV, and FP32 GDN state. The package's CUDA extensions
 are compiled with the running image's PyTorch and CUDA toolchain.
 
@@ -91,6 +91,16 @@ The TensorFold drafter reuses the target embedding and reads the saved NVFP4
 head. It uses TensorFold's 4-bit projection packing, per-request tap windows,
 context copies, and batched best-first tree and row allocator. The allocator
 starts with the GB10 reference cost curve and updates it from target forwards.
+On GB10, set `tree_dflash2_tensorfold_c1_auto_isolate` and
+`tree_dflash2_tensorfold_c1_reference_min_prefix_tokens` to use fixed costs for
+requests that reach the threshold without sharing the scheduler with another
+request since admission. Keep the unconditional C1 reference curve disabled
+when using this route.
+
+On Thor, the optional `TF_TREE_VERIFY_THOR_W4A4=1` uses W4A4 only for the
+native verifier MLP. The Triton FP8 prefill optimization is selected separately.
+See the [ARM64 image and patch guide](tensorfold_freetoken/patch_and_image.md#star-edge-优化与回滚).
+
 vLLM owns requests, page allocation, model weights, and target projections.
 The TensorFold tree attention maps committed keys through vLLM's page table
 and dequantizes FP8 keys with the layer's scales. BF16 pages are read directly.

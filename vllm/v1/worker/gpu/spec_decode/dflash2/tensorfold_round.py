@@ -37,6 +37,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.tensorfold_plan import (
     can_capture_batch_verification_graph,
     can_capture_verification_graph,
     is_long_verification_graph,
+    should_use_c1_reference_curve,
 )
 
 if TYPE_CHECKING:
@@ -81,6 +82,7 @@ class DraftRequest:
     context: list[int] = field(default_factory=list)
     taps: tuple | None = None
     proposed: TreeWindow | None = None
+    proposed_with_reference_curve: bool = False
     reported_additional_graph: bool = False
     reported_padded_graph: bool = False
     reported_device_accept: bool = False
@@ -162,8 +164,8 @@ class TensorFoldTreeDFlash2:
             ) from exc
         if installed != "0.6.0":
             raise ValueError(f"TensorFold tree mode requires 0.6.0, found {installed}.")
-        if torch.cuda.get_device_capability(device) != (12, 1):
-            raise ValueError("The TensorFold tree mode currently targets NVIDIA GB10.")
+        if torch.cuda.get_device_capability(device) not in ((11, 0), (12, 1)):
+            raise ValueError("TensorFold tree mode requires NVIDIA Thor or GB10.")
         spec, model = config.speculative_config, config.model_config
         assert spec is not None and spec.draft_model_config is not None
         if model is None or model.quantization not in (
@@ -209,6 +211,11 @@ class TensorFoldTreeDFlash2:
             or self.grouped_resident_stage
         )
         self.c1_reference_curve = spec.tree_dflash2_tensorfold_c1_reference_curve
+        self.c1_reference_min_prefix_tokens = (
+            spec.tree_dflash2_tensorfold_c1_reference_min_prefix_tokens
+        )
+        self.c1_auto_isolate = spec.tree_dflash2_tensorfold_c1_auto_isolate
+        self.c1_isolated_request_id: str | None = None
         self.pending_commit: C1CommitGraph | None = None
         self.use_c1_draft_graph = spec.tree_dflash2_tensorfold_c1_draft_graph
         self.c1_pinned_readback = spec.tree_dflash2_tensorfold_c1_pinned_readback
@@ -662,6 +669,7 @@ class TensorFoldTreeDFlash2:
             if entry is None:
                 continue
             entry.proposed = None
+            entry.proposed_with_reference_curve = False
             pos = draft_input.position
             start, stop = starts[i], starts[i] + len(draft_input.committed_ids)
             if stop <= start:
@@ -728,9 +736,19 @@ class TensorFoldTreeDFlash2:
                 if candidates:
                     trees[i] = (candidates, parents, scores)
         total_streams = sum(item.num_sampled > 0 for item in draft_inputs)
-        use_reference = self.c1_reference_curve and batch.num_reqs == 1
+        use_reference = False
         counts = []
         if trees:
+            use_reference = should_use_c1_reference_curve(
+                batch.num_reqs,
+                live[0][1].taps[3],
+                always=self.c1_reference_curve,
+                min_prefix_tokens=self.c1_reference_min_prefix_tokens,
+                eligible=(
+                    not self.c1_auto_isolate
+                    or self.c1_isolated_request_id == batch.req_ids[0]
+                ),
+            )
             counts = allocate(
                 [tree[2] for tree in trees.values()],
                 total_streams + sum(map(len, copy.values())),
@@ -755,6 +773,7 @@ class TensorFoldTreeDFlash2:
             else:
                 continue
             entry.proposed = TreeWindow((token, *tokens), (-1, *parents))
+            entry.proposed_with_reference_curve = use_reference
             proposals[i] = tokens
         return proposals
 
@@ -850,7 +869,13 @@ class TensorFoldTreeDFlash2:
             read_verify_metadata,
         )
 
-        observe_cost = not (self.c1_reference_curve and batch.num_reqs == 1)
+        observe_cost = not (
+            batch.num_reqs == 1
+            and (
+                self.c1_reference_curve
+                or self.requests[batch.req_ids[0]].proposed_with_reference_curve
+            )
+        )
         if observe_cost:
             start = torch.cuda.Event(enable_timing=True)
             end = torch.cuda.Event(enable_timing=True)

@@ -1,0 +1,195 @@
+diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -653,6 +653,9 @@
+         default=None, ge=1
+     )
+     """Use fixed GB10 costs for C1 once the committed prefix reaches this length."""
++
++    tree_dflash2_tensorfold_c1_auto_isolate: bool = False
++    """Limit the fixed C1 cost curve to requests with no concurrent peer."""
+ 
+     tree_dflash2_tensorfold_c1_draft_graph: bool = False
+     """Capture the native single-request DFlash2 draft block."""
+@@ -2200,6 +2203,14 @@
+         ) and (not self.enable_tree_dflash2 or self.tree_dflash2_mode != "tensorfold"):
+             raise ValueError(
+                 "The C1 reference cost curve requires tree mode=tensorfold."
++            )
++        if self.tree_dflash2_tensorfold_c1_auto_isolate and (
++            self.tree_dflash2_tensorfold_c1_reference_min_prefix_tokens is None
++            or self.tree_dflash2_tensorfold_c1_reference_curve
++        ):
++            raise ValueError(
++                "Tree-DFlash2 C1 isolation requires a minimum reference prefix "
++                "with the unconditional C1 reference curve disabled."
+             )
+         if self.tree_dflash2_tensorfold_c1_draft_graph and (
+             not self.enable_tree_dflash2 or self.tree_dflash2_mode != "tensorfold"
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -324,6 +324,9 @@
+     # drafter can skip proposing them.
+     skip_drafts: bool = False
+ 
++    # The scheduled request that has had no concurrent peer since admission.
++    tree_dflash2_isolated_req_id: str | None = None
++
+     @classmethod
+     def make_empty(cls) -> "SchedulerOutput":
+         return cls(
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -292,6 +292,11 @@
+             cache_size=encoder_cache_size, vllm_config=vllm_config
+         )
+         speculative_config = vllm_config.speculative_config
++        self.tree_dflash2_track_isolation = bool(
++            speculative_config
++            and speculative_config.tree_dflash2_tensorfold_c1_auto_isolate
++        )
++        self.tree_dflash2_isolated_req_id: str | None = None
+         self.use_eagle = False
+         self.use_eagle_block_drop = False
+         self.num_spec_tokens = vllm_config.num_speculative_tokens
+@@ -1746,6 +1751,12 @@
+             kv_connector_block_state=kv_connector_block_state,
+             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
+             skip_drafts=not drafts_needed,
++            tree_dflash2_isolated_req_id=(
++                self.tree_dflash2_isolated_req_id
++                if len(num_scheduled_tokens) == 1
++                and self.tree_dflash2_isolated_req_id in num_scheduled_tokens
++                else None
++            ),
+             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
+         )
+ 
+@@ -2943,6 +2954,11 @@
+                 # Streaming-input session finished.
+                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+         else:
++            if self.tree_dflash2_track_isolation:
++                # Only arrivals can qualify. Draining the queue cannot promote a tail.
++                self.tree_dflash2_isolated_req_id = (
++                    None if self.requests else request.request_id
++                )
+             if request.resumable:
+                 request.streaming_queue = deque()
+             self._enqueue_waiting_request(request)
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1835,6 +1835,9 @@
+     ) -> ModelRunnerOutput | IntermediateTensors | None:
+         if self.tensorfold_tree is not None:
+             self.tensorfold_tree.wait_for_commit()
++            self.tensorfold_tree.c1_isolated_request_id = (
++                None if dummy_run else scheduler_output.tree_dflash2_isolated_req_id
++            )
+         if not dummy_run:
+             # Update the request states.
+             self.update_pp_decode_requests()
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/tensorfold_plan.py b/vllm/v1/worker/gpu/spec_decode/dflash2/tensorfold_plan.py
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/tensorfold_plan.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/tensorfold_plan.py
+@@ -171,10 +171,20 @@
+ 
+ 
+ def should_use_c1_reference_curve(
+-    requests: int, prefix_tokens: int, *, always: bool, min_prefix_tokens: int | None
++    requests: int,
++    prefix_tokens: int,
++    *,
++    always: bool,
++    min_prefix_tokens: int | None,
++    eligible: bool = True,
+ ) -> bool:
+-    return requests == 1 and (
+-        always or (min_prefix_tokens is not None and prefix_tokens >= min_prefix_tokens)
++    return (
++        eligible
++        and requests == 1
++        and (
++            always
++            or (min_prefix_tokens is not None and prefix_tokens >= min_prefix_tokens)
++        )
+     )
+ 
+ 
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/tensorfold_round.py b/vllm/v1/worker/gpu/spec_decode/dflash2/tensorfold_round.py
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/tensorfold_round.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/tensorfold_round.py
+@@ -83,6 +83,7 @@
+     context: list[int] = field(default_factory=list)
+     taps: tuple | None = None
+     proposed: TreeWindow | None = None
++    proposed_with_reference_curve: bool = False
+     reported_additional_graph: bool = False
+     reported_padded_graph: bool = False
+     reported_device_accept: bool = False
+@@ -221,6 +222,8 @@
+         self.c1_reference_min_prefix_tokens = (
+             spec.tree_dflash2_tensorfold_c1_reference_min_prefix_tokens
+         )
++        self.c1_auto_isolate = spec.tree_dflash2_tensorfold_c1_auto_isolate
++        self.c1_isolated_request_id: str | None = None
+         self.pending_commit: C1CommitGraph | None = None
+         self.use_c1_draft_graph = spec.tree_dflash2_tensorfold_c1_draft_graph
+         self.c1_pinned_readback = spec.tree_dflash2_tensorfold_c1_pinned_readback
+@@ -754,13 +757,19 @@
+                     trees[i] = (candidates, parents, scores)
+         total_streams = sum(item.num_sampled > 0 for item in draft_inputs)
+         counts = []
++        use_reference = False
+         if trees:
+             prefix_tokens = live[0][1].taps[3]
++            eligible = (
++                not self.c1_auto_isolate
++                or self.c1_isolated_request_id == batch.req_ids[0]
++            )
+             use_reference = should_use_c1_reference_curve(
+                 batch.num_reqs,
+                 prefix_tokens,
+                 always=self.c1_reference_curve,
+                 min_prefix_tokens=self.c1_reference_min_prefix_tokens,
++                eligible=eligible,
+             )
+             curve = self.cost.curve(use_reference=use_reference)
+             if self.batch_costs is not None and not batch.has_prefill and len(live) > 1:
+@@ -797,6 +806,7 @@
+             else:
+                 continue
+             entry.proposed = TreeWindow((token, *tokens), (-1, *parents))
++            entry.proposed_with_reference_curve = use_reference
+             proposals[i] = tokens
+         return proposals
+ 
+@@ -892,12 +902,19 @@
+             read_verify_metadata,
+         )
+ 
+-        observe_cost = not should_use_c1_reference_curve(
+-            batch.num_reqs,
+-            int(batch.num_computed_tokens_np[0]),
+-            always=self.c1_reference_curve,
+-            min_prefix_tokens=self.c1_reference_min_prefix_tokens,
+-        )
++        if self.c1_auto_isolate:
++            # Account for the curve that produced the scheduled tree.
++            observe_cost = (
++                batch.num_reqs != 1
++                or not self.requests[batch.req_ids[0]].proposed_with_reference_curve
++            )
++        else:
++            observe_cost = not should_use_c1_reference_curve(
++                batch.num_reqs,
++                int(batch.num_computed_tokens_np[0]),
++                always=self.c1_reference_curve,
++                min_prefix_tokens=self.c1_reference_min_prefix_tokens,
++            )
+         if observe_cost:
+             start = torch.cuda.Event(enable_timing=True)
+             end = torch.cuda.Event(enable_timing=True)

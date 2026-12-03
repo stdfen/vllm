@@ -73,6 +73,7 @@ ENV TORCH_CUDA_ARCH_LIST=""
 COPY select_gpu.py /opt/tree-dflash2/
 RUN --mount=type=bind,source=install_dual_arch.py,target=/tmp/install_dual_arch.py,readonly \
     --mount=type=bind,source=patches/vllm-thor-fp8-prefill.patch,target=/tmp/vllm-thor-fp8-prefill.patch,readonly \
+    --mount=type=bind,source=patches/thor-w4a4-tree-verify.patch,target=/tmp/thor-w4a4-tree-verify.patch,readonly \
     set -eu; \
     /opt/tree-venv/bin/python -B /tmp/install_dual_arch.py /tmp/vllm-thor-fp8-prefill.patch; \
     VLLM_TARGET_DEVICE=cpu /opt/tree-venv/bin/python -B /opt/tree-dflash2/verify_image.py --profiles

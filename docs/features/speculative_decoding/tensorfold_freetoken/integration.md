@@ -22,6 +22,13 @@ Tree-DFlash2 是 V2 Model Runner 的可选路径。
 实验候选限宽、固定宽度、侧流重叠和 fused conv 等选项按详细配置文档选择。
 当前归档的性能数据按上述 JSON 的开关记录。[Tree-DFlash2 配置说明](../tree_dflash2.md)
 
+## ARM64 Star Edge 补丁
+
+`arm64-a1-256k` 构建目标复用发布包中的 GB10 C1 隔离路由，并在构建时应用
+Thor FP8 prefill 和 Thor W4A4 验树 MLP 补丁。W4A4 通过环境变量开启。
+下文性能数据对应此前锁定的 GB10 发布镜像。
+[适用条件与构建步骤](patch_and_image.md#star-edge-优化与回滚)
+
 ## 验证和已知问题
 
 - Windows 的树规划及候选逻辑测试共 63 项通过。两份测试文件为

@@ -643,6 +643,14 @@ class SpeculativeConfig:
     tree_dflash2_tensorfold_c1_reference_curve: bool = False
     """Use TensorFold's fixed GB10 verification costs for single-request trees."""
 
+    tree_dflash2_tensorfold_c1_reference_min_prefix_tokens: int | None = Field(
+        default=None, ge=1
+    )
+    """Use fixed GB10 costs for C1 once the committed prefix reaches this length."""
+
+    tree_dflash2_tensorfold_c1_auto_isolate: bool = False
+    """Limit the threshold-based C1 curve to requests with no concurrent peer."""
+
     tree_dflash2_tensorfold_c1_draft_graph: bool = False
     """Capture the native single-request DFlash2 draft block."""
 
@@ -2168,11 +2176,20 @@ class SpeculativeConfig:
             raise ValueError(
                 "TensorFold direct recurrent commit requires device acceptance."
             )
-        if self.tree_dflash2_tensorfold_c1_reference_curve and (
-            not self.enable_tree_dflash2 or self.tree_dflash2_mode != "tensorfold"
-        ):
+        if (
+            self.tree_dflash2_tensorfold_c1_reference_curve
+            or self.tree_dflash2_tensorfold_c1_reference_min_prefix_tokens is not None
+        ) and (not self.enable_tree_dflash2 or self.tree_dflash2_mode != "tensorfold"):
             raise ValueError(
                 "The C1 reference cost curve requires tree mode=tensorfold."
+            )
+        if self.tree_dflash2_tensorfold_c1_auto_isolate and (
+            self.tree_dflash2_tensorfold_c1_reference_min_prefix_tokens is None
+            or self.tree_dflash2_tensorfold_c1_reference_curve
+        ):
+            raise ValueError(
+                "Tree-DFlash2 C1 isolation requires a minimum reference prefix "
+                "with the unconditional C1 reference curve disabled."
             )
         if self.tree_dflash2_tensorfold_c1_draft_graph and (
             not self.enable_tree_dflash2 or self.tree_dflash2_mode != "tensorfold"

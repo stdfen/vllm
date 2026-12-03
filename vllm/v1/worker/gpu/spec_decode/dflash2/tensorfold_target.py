@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """TensorFold dense target verification with vLLM-owned cache pages."""
 
+import json
+import math
+import os
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -26,6 +29,102 @@ C1_QMM_SPLITS = {
     (linear.FP8, 1024, 5120): (2, 32),
     (linear.FP8, 5120, 6144): (1, 64),
 }
+THOR_W4A4_MIN_ROWS = 1
+
+
+class _ThorW4A4Projection:
+    """A ModelOpt NVFP4 projection for the native decode verifier."""
+
+    def __init__(
+        self,
+        model_dir: Path,
+        weight_map: dict[str, str],
+        prefix: str,
+        source: linear.Fp4Linear,
+        device: torch.device,
+    ) -> None:
+        from safetensors import safe_open
+
+        from vllm._custom_ops import scaled_fp4_quant
+        from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+            swizzle_blockscale,
+        )
+        from vllm.utils.flashinfer import flashinfer_scaled_fp4_mm
+
+        names = tuple(
+            f"{prefix}.{suffix}"
+            for suffix in ("weight", "weight_scale", "weight_scale_2", "input_scale")
+        )
+        shard = weight_map.get(names[0])
+        if shard is None or any(weight_map.get(name) != shard for name in names):
+            raise ValueError(f"Thor W4A4 needs all ModelOpt tensors for {prefix}.")
+        with safe_open(model_dir / shard, framework="pt", device="cpu") as f:
+            weight, scales, weight_scale, input_scale = map(f.get_tensor, names)
+            if (
+                source.n % 128
+                or source.k % 64
+                or weight.shape != (source.n, source.k // 2)
+                or weight.dtype != torch.uint8
+                or scales.shape != (source.n, source.k // 16)
+                or scales.dtype != torch.float8_e4m3fn
+            ):
+                raise ValueError(f"Invalid Thor W4A4 weight layout for {prefix}.")
+            for scale in (weight_scale, input_scale):
+                value = scale.item() if scale.numel() == 1 else math.nan
+                if not math.isfinite(value) or value <= 0:
+                    raise ValueError(f"Invalid Thor W4A4 global scale for {prefix}.")
+            self.weight = weight.to(device).contiguous()
+            self.scales = swizzle_blockscale(scales.to(device).contiguous())
+            weight_global = weight_scale.to(device, torch.float32).reshape(1)
+            input_global = input_scale.to(device, torch.float32).reshape(1)
+
+        self.input_inv = input_global.reciprocal()
+        self.alpha = weight_global * input_global
+        self.quantize = scaled_fp4_quant
+        self.gemm = flashinfer_scaled_fp4_mm
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[0] < THOR_W4A4_MIN_ROWS:
+            return x.new_empty((0, self.weight.shape[0]))
+        data, scales = self.quantize(
+            x,
+            self.input_inv,
+            is_sf_swizzled_layout=True,
+            backend="flashinfer-cutlass",
+            padded_n=x.shape[-1],
+        )
+        return self.gemm(
+            data,
+            self.weight,
+            scales,
+            self.scales,
+            self.alpha,
+            torch.bfloat16,
+            backend="cutlass",
+        )
+
+
+def _prepare_thor_w4a4_mlp(
+    weights: Weights,
+    c1_weights: Weights | None,
+    model_dir: Path,
+    device: torch.device,
+) -> None:
+    index = model_dir / "model.safetensors.index.json"
+    weight_map = json.loads(index.read_bytes())["weight_map"]
+    for idx, layer in enumerate(weights.layers):
+        for name in ("gate", "up", "down"):
+            original = getattr(layer, name)
+            if not isinstance(original, linear.Fp4Linear):
+                raise ValueError("Thor W4A4 needs the dense Qwen3.8 NVFP4 MLP.")
+            prefix = f"model.language_model.layers.{idx}.mlp.{name}_proj"
+            projection = _ThorW4A4Projection(
+                model_dir, weight_map, prefix, original, device
+            )
+            # Drop the old tensors one projection at a time, including C1 views.
+            setattr(layer, name, projection)
+            if c1_weights is not None:
+                setattr(c1_weights.layers[idx], name, projection)
 
 
 class _C1SplitProjection:
@@ -129,6 +228,11 @@ class TensorFoldNativeTarget:
         *,
         c1_qmm_split: bool = False,
     ):
+        use_thor_w4a4 = os.environ.get("TF_TREE_VERIFY_THOR_W4A4") == "1"
+        if use_thor_w4a4 and (
+            device.type != "cuda" or torch.cuda.get_device_capability(device) != (11, 0)
+        ):
+            raise ValueError("TF_TREE_VERIFY_THOR_W4A4 requires a Thor SM110 GPU.")
         self.weights = load_nvfp4(model_dir, str(device))
         self.taps = tuple(target.aux_hidden_state_layers)
         cfg = self.weights.config
@@ -152,6 +256,14 @@ class TensorFoldNativeTarget:
                 layer.linear_attn if weights.linear else layer.self_attn.attn
             )
         self.c1_weights = _with_c1_qmm_splits(self.weights) if c1_qmm_split else None
+        if use_thor_w4a4:
+            _prepare_thor_w4a4_mlp(self.weights, self.c1_weights, model_dir, device)
+            torch.cuda.empty_cache()
+            logger.info(
+                "TensorFold Thor W4A4 verifier MLP: %d projections, min_rows=%d.",
+                3 * len(self.weights.layers),
+                THOR_W4A4_MIN_ROWS,
+            )
 
     def forward(
         self, verify: TensorFoldVerify, ids: torch.Tensor, positions: torch.Tensor

@@ -1835,6 +1835,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     ) -> ModelRunnerOutput | IntermediateTensors | None:
         if self.tensorfold_tree is not None:
             self.tensorfold_tree.wait_for_commit()
+            self.tensorfold_tree.c1_isolated_request_id = (
+                None if dummy_run else scheduler_output.tree_dflash2_isolated_req_id
+            )
         if not dummy_run:
             # Update the request states.
             self.update_pp_decode_requests()
