@@ -54,8 +54,6 @@ def choose(
     if temperature <= 0:
         return ids[0]
     top_k = 20 if top_k <= 0 else top_k
-    if top_k + 8 > 64:
-        raise ValueError("TensorFold sampling supports at most 56 top-k candidates")
     k = max(1, min(top_k, len(values)))
     scaled = [float(v) / max(temperature, 1e-6) for v in values[:k]]
     scores = [

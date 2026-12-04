@@ -229,6 +229,24 @@ can occur due to following factors:
 
 For mitigation strategies, please refer to the FAQ entry *Can the output of a prompt vary across runs in vLLM?* in the [FAQs](../../usage/faq.md).
 
+## Structured outputs with DeepSeek TensorFold DSpark
+
+With `dspark_implementation="tensorfold_full"`, the V2 runner applies the
+request's grammar to the target logits before TensorFold samples them.
+For example, use `response_format={"type": "json_object"}` with a prompt
+that requests JSON, or provide a strict `json_schema` to constrain fields.
+Structured and ordinary requests can share a batch. The runner maps each
+grammar to its request's compacted rows. Only the grammar-validated draft
+prefix can be accepted, followed by a target token at the first unaccepted
+position. This applies to streaming responses as well.
+
+The independent path requires five draft positions, greedy draft sampling,
+standard rejection configuration and a checkpoint with a confidence head and
+full draft vocabulary. Its target sampler supports nonzero temperatures and
+explicit top-k windows above 56. Unbounded top-k uses the TensorFold default
+of 20. Non-greedy sampling transfers logits to the host and can slow down
+mixed-temperature batches.
+
 ## DeepSeek V4.1 Engram synchronization
 
 These fork-specific settings are opt-in and must match on all TP ranks.

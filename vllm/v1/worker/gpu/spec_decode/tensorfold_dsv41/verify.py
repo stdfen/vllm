@@ -19,7 +19,9 @@ class TensorFoldSamplerOutput(SamplerOutput):
 
 
 @triton.jit
-def _accept(picks, inputs, indices, cu, out, counts, stride: tl.constexpr):
+def _accept(
+    picks, inputs, indices, cu, out, counts, invalid_drafts, stride: tl.constexpr
+):
     req = tl.program_id(0)
     start = tl.load(cu + req)
     end = tl.load(cu + req + 1)
@@ -31,6 +33,9 @@ def _accept(picks, inputs, indices, cu, out, counts, stride: tl.constexpr):
         input_idx = tl.load(indices + start + j + 1)
         candidate = tl.load(inputs + input_idx)
         hit = active & (candidate == wanted)
+        if invalid_drafts is not None:
+            # Draft j occupies row j+1. Row j still predicts its correction.
+            hit = hit & ~tl.load(invalid_drafts + start + j + 1)
         if hit:
             tl.store(out + req * stride + kept, candidate)
             kept += 1
@@ -40,7 +45,9 @@ def _accept(picks, inputs, indices, cu, out, counts, stride: tl.constexpr):
     tl.store(counts + req, kept + 1)
 
 
-def verify_target(logits, batch, sampler, req_states, max_drafts):
+def verify_target(
+    logits, batch, sampler, req_states, max_drafts, *, invalid_drafts=None
+):
     """Sample every target row, then keep the first matching chain prefix."""
     state = sampler.sampling_states
     raw_logits = logits
@@ -62,8 +69,8 @@ def verify_target(logits, batch, sampler, req_states, max_drafts):
     if np.all(temperatures == 0):
         picks = logits.argmax(dim=-1)
     else:
-        # TensorFold draws only from top-k+8 candidates on the host. Retain
-        # exact lower-id ties by lexsort; this slower path is not the C1/T0 perf arm.
+        # Keep the pinned default and lower-id ties. Explicit wider windows
+        # must include all k candidates, even in a mixed-temperature batch.
         with gpu_sync_allowed():
             cpu_logits = logits.float().cpu().numpy()
             positions = (batch.positions[batch.logits_indices] + 1).cpu().tolist()
@@ -71,8 +78,11 @@ def verify_target(logits, batch, sampler, req_states, max_drafts):
         result = []
         for r in range(batch.num_reqs):
             slot = batch.idx_mapping_np[r]
+            top_k = int(state.top_k.np[slot])
+            if top_k <= 0 or top_k >= logits.shape[-1]:
+                top_k = 20
             for row in range(batch.cu_num_logits_np[r], batch.cu_num_logits_np[r + 1]):
-                order = np.lexsort((ids, -cpu_logits[row]))[:64]
+                order = np.lexsort((ids, -cpu_logits[row]))[:top_k]
                 result.append(
                     choose(
                         cpu_logits[row, order].tolist(),
@@ -80,11 +90,7 @@ def verify_target(logits, batch, sampler, req_states, max_drafts):
                         seed=int(state.seeds.np[slot]),
                         position=positions[row],
                         temperature=float(temperatures[r]),
-                        top_k=(
-                            20
-                            if state.top_k.np[slot] >= logits.shape[-1]
-                            else int(state.top_k.np[slot])
-                        ),
+                        top_k=top_k,
                         top_p=float(state.top_p.np[slot]),
                         min_p=float(state.min_p.np[slot]),
                     )
@@ -101,6 +107,7 @@ def verify_target(logits, batch, sampler, req_states, max_drafts):
         batch.cu_num_logits,
         sampled,
         counts,
+        invalid_drafts,
         max_drafts + 1,
     )
     counts, rejected = get_num_sampled_and_rejected(

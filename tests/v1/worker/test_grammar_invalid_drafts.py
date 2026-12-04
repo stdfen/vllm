@@ -12,6 +12,7 @@ at a position the model really does sample.
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from vllm.v1.worker.gpu.structured_outputs import grammar_invalid_drafts
@@ -54,3 +55,30 @@ def test_follow_the_device_layout_under_adaptive_verification():
     # 3 for "b": the real rows are a=0..2, b=3..6, not the scheduled 0..3, 4..7.
     batch = _input_batch(["a", "b"], [3, 3], num_admitted=[2, 3])
     assert _invalid_rows(batch, ["a", "b"], [1, 0]) == [2, 4, 5, 6]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU kernels")
+def test_tensorfold_accept_stops_before_permissive_rows():
+    """Even matching tokens beyond the grammar prefix must not be committed."""
+    from vllm.v1.worker.gpu.spec_decode.tensorfold_dsv41.verify import _accept
+
+    # Compacted windows with two, one and three drafts. All drafts match.
+    # The middle request is unconstrained. The outer requests may accept
+    # one and zero drafts, respectively, plus a valid correction.
+    device = "cuda"
+    inputs = torch.tensor([1, 11, 12, 2, 21, 3, 31, 32, 33], device=device)
+    picks = torch.tensor([11, 12, 13, 21, 22, 31, 32, 33, 34], device=device)
+    invalid = torch.tensor(
+        [False, False, True, False, False, False, True, True, True], device=device
+    )
+    cu = torch.tensor([0, 3, 5, 9], dtype=torch.int32, device=device)
+    indices = torch.arange(9, device=device)
+    out = torch.full((3, 6), -1, device=device)
+    counts = torch.empty(3, dtype=torch.int32, device=device)
+    _accept[(3,)](picks, inputs, indices, cu, out, counts, invalid, 6)
+    assert counts.tolist() == [2, 2, 1]
+    assert out.tolist() == [
+        [11, 12, -1, -1, -1, -1],
+        [21, 22, -1, -1, -1, -1],
+        [31, -1, -1, -1, -1, -1],
+    ]

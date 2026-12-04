@@ -27,6 +27,19 @@ inputs = [json.loads(x) for x in (DATA / "input.jsonl").read_text().splitlines()
 expected = [json.loads(x) for x in (DATA / "expected.jsonl").read_text().splitlines()]
 
 
+def test_wide_top_k_keeps_the_only_grammar_allowed_token():
+    # A legal request with top_k > 56 used to raise inside model_runner.sample.
+    selected = sampling["choose"](
+        [0.0] + [float("-inf")] * 79,
+        list(range(80)),
+        seed=41,
+        position=3,
+        temperature=0.7,
+        top_k=80,
+    )
+    assert selected == 0
+
+
 @pytest.mark.parametrize("streams", [2, 4, 8])
 def test_multilane_joint_budget_and_copy_reservation(streams):
     rule = core["MultiLaneRule"]()

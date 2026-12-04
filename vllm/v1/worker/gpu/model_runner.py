@@ -1740,29 +1740,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
-        if getattr(self.speculator, "tensorfold_full", False):
-            if grammar_output is not None and not self.speculator.warming_up:
-                raise ValueError(
-                    "TensorFold full port has no structured-output adapter"
-                )
-            from vllm.v1.worker.gpu.spec_decode.tensorfold_dsv41.verify import (
-                verify_target,
-            )
-
-            logits = self.model.compute_logits(
-                hidden_states[input_batch.logits_indices]
-            )
-            output = verify_target(
-                logits,
-                input_batch,
-                self.sampler,
-                self.req_states,
-                self.num_speculative_steps,
-            )
-            self.speculator.record_target_output(input_batch, output, self.req_states)
-            return output, output.num_sampled, output.num_rejected
-        if self.greedy_argmax is not None and self.greedy_argmax.applies(
-            input_batch, grammar_output
+        tensorfold_full = getattr(self.speculator, "tensorfold_full", False)
+        if (
+            not tensorfold_full
+            and self.greedy_argmax is not None
+            and self.greedy_argmax.applies(input_batch, grammar_output)
         ):
             # Every request greedy, nothing reading or editing the logits: the
             # same tokens from (value, index) pairs per vocabulary shard.
@@ -1804,6 +1786,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 grammar_output.structured_output_request_ids,
                 grammar_output.num_acceptable_drafts,
             )
+
+        if tensorfold_full:
+            from vllm.v1.worker.gpu.spec_decode.tensorfold_dsv41.verify import (
+                verify_target,
+            )
+
+            output = verify_target(
+                logits,
+                input_batch,
+                self.sampler,
+                self.req_states,
+                self.num_speculative_steps,
+                invalid_drafts=invalid_drafts,
+            )
+            self.speculator.record_target_output(input_batch, output, self.req_states)
+            return output, output.num_sampled, output.num_rejected
 
         if self.depth_policy is not None and input_batch.num_draft_tokens > 0:
             dead = input_batch.depth_dead_rows
